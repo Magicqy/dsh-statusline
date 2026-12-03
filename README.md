@@ -14,9 +14,94 @@ One line at the bottom of DeepSeek Harness: the current session's git branch, wo
 
 Outside a repository it shows the directory and "not a git repository". If `git` is missing or does not answer within 5 seconds, the row says `git not found` or `git timed out` instead of pretending the directory is not a repository. The row appears only while a session with a working directory is open; the empty start screen has nothing to show.
 
-## Fetch button
+## Action buttons
 
-Inside a repository the row ends with a `fetch` button. It runs `git fetch --prune` in the session's directory and reports `fetch ✓` or `fetch ✕` for four seconds, with git's own output in the tooltip. A successful fetch re-reads the row immediately, so `↑a ↓b` reflects the new remote-tracking refs without waiting for the next poll.
+The row ends with the buttons you configure. Each runs in the session's directory and reports `✓` or `✕` for four seconds, with the command's output in the tooltip; a successful action re-reads the row immediately, so `↑a ↓b` reflects it without waiting for the next poll. Only one command runs at a time.
+
+## Configure the buttons
+
+Buttons are the plugin's Loader config: the `actions` list on the `statusline` row in the profile's `cordis.patch.yml` (`$DSH_HOME/profiles/<profile>/cordis.patch.yml`). The `dsh-hmr` plugin watches that file, so saving it re-applies this plugin and the row redraws with the new buttons — no reinstall, no DSH restart. The config is per profile.
+
+Nothing is built in: without `actions`, the row has no buttons at all.
+
+```yaml
+- id: statusline
+  config:
+    actions:
+      - id: fetch
+        label: fetch
+        command: [git, fetch, --prune]
+      - id: pull
+        label: pull
+        command: [git, pull, --rebase]
+      - id: rebase
+        label: rebase
+        command: [git, rebase, origin/main]
+      - id: test
+        label: test
+        command: [npm, test]
+        timeoutMs: 300000
+      - id: open
+        label: open
+        command: [code, "${DSH_TOP}"]
+      - id: sync
+        label: sync
+        steps:
+          - [git, fetch, --prune]
+          - [git, pull, --rebase]
+        timeoutMs: 300000
+```
+
+`command` is a plain argv — the program first, then its arguments. Nothing is tied to git: the plugin runs the program in the session's directory without a shell, so a pipeline or a shell builtin has to be spelled out, for example `[pwsh, -NoProfile, -Command, "git fetch; git rebase origin/main"]`.
+
+### Composite commands
+
+An action with `steps` instead of `command` runs several argv commands in order: each step starts only when the previous one exited 0, the first failure stops the sequence, and `timeoutMs` bounds the whole sequence rather than each step. The tooltip shows each step's heading and output, plus which step failed:
+
+```
+[1/2] git fetch --prune
+[2/2] git pull --rebase
+step 2 failed: exit 1
+```
+
+Steps share the same working directory and context variables. `command` and `steps` are exclusive: an entry with both, or with neither, is skipped.
+
+A worktree flow that mirrors a merge request — fetch, rebase the feature branch onto the remote main, then fast-forward the main worktree to it:
+
+```yaml
+- id: sync-and-merge
+  label: sync and merge
+  steps:
+    - [git, fetch, --prune]
+    - [git, rebase, origin/main]
+    - [git, -C, "${DSH_MAIN_WORKTREE}", merge, --ff-only, "${DSH_BRANCH}"]
+  timeoutMs: 300000
+```
+
+This updates only the local `main`; pushing stays a separate step. The main worktree must be on `main`, and the merge is `--ff-only`, so a diverged or dirty `main` fails and reports instead of creating a merge commit.
+
+### Context variables
+
+Every command receives these variables as environment variables, and can interpolate them into its arguments as `$DSH_…` or `${DSH_…}`:
+
+| Variable | Value |
+|---|---|
+| `DSH_CWD` | the session's working directory |
+| `DSH_TOP` | repository root, empty outside a repository |
+| `DSH_MAIN_WORKTREE` | checkout that holds the main worktree (where `main` is checked out), empty outside a repository |
+| `DSH_REPO` | repository name, empty outside a repository |
+| `DSH_WORKTREE` | checkout directory name |
+| `DSH_BRANCH` | current branch, or the short commit when detached |
+| `DSH_AHEAD` / `DSH_BEHIND` | commits ahead / behind the upstream |
+| `DSH_DIRTY` | `1` when there are uncommitted changes |
+| `DSH_FILES` | number of changed paths |
+
+A token with an unknown name is left untouched, so a literal `$` survives. Commands run non-interactively: something that waits for a terminal — an editor, a pager, a password prompt — only sees the timeout.
+
+- One to eight actions. `id` is lowercase letters, digits, `_` and `-` (at most 16 characters); `label` is at most 16 characters; a command is at most 16 arguments of at most 200 characters; `steps` holds at most 8 such commands.
+- `timeoutMs` is optional (1000–600000, default 120000), and for a composite action it covers all steps together.
+- Invalid entries are skipped; an empty or missing list means no buttons.
+- Keep the list short: the row has limited width, and the buttons are the only controls in it.
 
 ## Install
 
@@ -40,14 +125,15 @@ Then restart DeepSeek Harness: a page refresh reloads the browser half but does 
 
 ## Requirements
 
-- `git` on PATH. The row itself runs only read-only commands, with a 5 s timeout; a missing or slow `git` is reported as such instead of being shown as "not a git repository". The `fetch` button runs `git fetch --prune`, which updates remote-tracking refs.
+- `git` on PATH for the row itself. The row runs only read-only commands, with a 5 s timeout; a missing or slow `git` is reported as such instead of being shown as "not a git repository". The action buttons run their configured `command`, which does not have to be git at all.
 - DSH `0.2.2-rc.x`; developed and tested on `0.2.2-rc.5`. The client reads the sessions store shape (`retainedBy`, `projectionsBySession`), so a future release may need an update.
 
 ## Privacy
 
 - Read-only git for the row: `rev-parse` and `status --porcelain=v2`.
-- `git fetch --prune` only when you click the `fetch` button.
-- Three routes under the harness's normal same-origin authentication: `GET /api/statusline/git?cwd=<absolute path>`, `POST /api/statusline/fetch`, and `POST /api/statusline/report`.
+- The `command` of a button runs only when you click it; there is no built-in command set.
+- Reads the `actions` config from the profile's `cordis.patch.yml`; writes nothing outside the OS temp directory.
+- Three routes under the harness's normal same-origin authentication: `GET /api/statusline/git?cwd=<absolute path>`, `POST /api/statusline/action`, and `POST /api/statusline/report`.
 - Nothing is written to disk unless `DSH_STATUSLINE_REPORT=1` is set, in which case the self-check log goes to the OS temp directory.
 
 ## Uninstall

@@ -65,7 +65,6 @@ window.__ModuleLoader__.load({
       action: {
         flexShrink: "0",
         alignSelf: "center",
-        marginLeft: "auto",
         height: "18px",
         padding: "0 6px",
         border: "1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.35))",
@@ -75,6 +74,13 @@ window.__ModuleLoader__.load({
         font: "inherit",
         lineHeight: "16px",
         cursor: "pointer",
+      },
+      actions: {
+        display: "flex",
+        alignItems: "center",
+        gap: "6px",
+        flexShrink: "0",
+        marginLeft: "auto",
       },
       actionRunning: {
         cursor: "default",
@@ -198,10 +204,10 @@ window.__ModuleLoader__.load({
         return undefined;
       });
       const [git, setGit] = react.useState(null);
-      // The fetch button: "idle" until clicked, then running / ok / failed until
-      // the badge resets. `refreshToken` re-runs the status effect right away so
-      // ahead/behind reflects the fetch without waiting for the next poll.
-      const [fetchRun, setFetchRun] = react.useState({ state: "idle", message: "" });
+      // The action buttons: one shared state so only one git mutation runs at a
+      // time. `refreshToken` re-runs the status effect right away so ahead/behind
+      // reflects the action without waiting for the next poll.
+      const [action, setAction] = react.useState({ id: "", state: "idle", message: "" });
       const [refreshToken, setRefreshToken] = react.useState(0);
       const resetTimer = react.useRef(undefined);
       react.useEffect(
@@ -277,28 +283,29 @@ window.__ModuleLoader__.load({
         };
       }, [cwd, refreshToken]);
 
-      /** Run `git fetch --prune` once, then show the outcome for a few seconds. */
-      const runFetch = react.useCallback(async () => {
+      /** Run one git action once, then show the outcome for a few seconds. */
+      const runAction = react.useCallback(async (id) => {
         if (typeof cwd !== "string" || cwd.length === 0) return;
         if (resetTimer.current !== undefined) {
           clearTimeout(resetTimer.current);
           resetTimer.current = undefined;
         }
-        setFetchRun({ state: "running", message: "" });
+        setAction({ id, state: "running", message: "" });
         let outcome;
         try {
-          const response = await fetch(apiUrl("statusline/fetch"), {
+          const response = await fetch(apiUrl("statusline/action"), {
             method: "POST",
             credentials: "same-origin",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ cwd }),
+            body: JSON.stringify({ cwd, id }),
           });
           const data = await response.json().catch(() => undefined);
           if (data !== undefined && data.ok === true) {
-            outcome = { state: "ok", message: String(data.message ?? "fetch complete") };
+            outcome = { id, state: "ok", message: String(data.message ?? "done") };
             setRefreshToken((value) => value + 1);
           } else {
             outcome = {
+              id,
               state: "failed",
               message:
                 data !== undefined && typeof data.message === "string"
@@ -309,12 +316,12 @@ window.__ModuleLoader__.load({
             };
           }
         } catch (error) {
-          outcome = { state: "failed", message: String(error) };
+          outcome = { id, state: "failed", message: String(error) };
         }
-        setFetchRun(outcome);
+        setAction(outcome);
         resetTimer.current = setTimeout(() => {
           resetTimer.current = undefined;
-          setFetchRun({ state: "idle", message: "" });
+          setAction({ id: "", state: "idle", message: "" });
         }, 4000);
       }, [cwd]);
 
@@ -353,6 +360,8 @@ window.__ModuleLoader__.load({
       // directories cannot briefly show the previous directory's data.
       const ready = git !== null && samePath(git.cwd, cwd);
       const inRepo = ready && git.inRepo === true;
+      // The Host owns the action list; an empty list means no buttons are configured.
+      const actionList = git !== null && Array.isArray(git.actions) ? git.actions : [];
       // A failed `git status` is neither clean nor dirty; say so instead of showing 0.
       const statusFailed = git !== null && typeof git.statusUnavailable === "string" ? git.statusUnavailable : null;
       // Tell "still loading", "git is unusable" and "no repository" apart: a missing
@@ -521,40 +530,44 @@ window.__ModuleLoader__.load({
         rowChildren.push(part);
       });
 
-      // The fetch button sits at the right end, inside the repository only: it is
-      // the one control on this row, so it keeps its own state badge.
-      if (inRepo) {
-        const fetchLabel =
-          fetchRun.state === "running"
-            ? "fetching"
-            : fetchRun.state === "ok"
-              ? "fetch ✓"
-              : fetchRun.state === "failed"
-                ? "fetch ✕"
-                : "fetch";
-        const fetchStyle = {
-          ...STYLES.action,
-          ...(fetchRun.state === "running" ? STYLES.actionRunning : null),
-          ...(fetchRun.state === "ok" ? STYLES.actionOk : null),
-          ...(fetchRun.state === "failed" ? STYLES.actionFailed : null),
-        };
-        rowChildren.push(
-          jsx(
+      // The action buttons sit at the right end once the Host reports the row:
+      // commands are user-defined, so they do not require a repository. One
+      // shared busy state keeps two commands from racing.
+      if (actionList.length > 0) {
+        const busy = action.state === "running";
+        const buttons = actionList.map(({ id, label }) => {
+          const current = action.id === id;
+          const suffix =
+            current && action.state === "running"
+              ? "…"
+              : current && action.state === "ok"
+                ? " ✓"
+                : current && action.state === "failed"
+                  ? " ✕"
+                  : "";
+          const buttonStyle = {
+            ...STYLES.action,
+            ...(busy ? STYLES.actionRunning : null),
+            ...(current && action.state === "ok" ? STYLES.actionOk : null),
+            ...(current && action.state === "failed" ? STYLES.actionFailed : null),
+          };
+          return jsx(
             "button",
             {
               type: "button",
-              "data-dsh-statusline": "fetch",
-              disabled: fetchRun.state === "running",
+              "data-dsh-statusline": id,
+              disabled: busy,
               onClick: () => {
-                void runFetch();
+                void runAction(id);
               },
-              title: fetchRun.message !== "" ? fetchRun.message : "git fetch --prune",
-              style: fetchStyle,
-              children: fetchLabel,
+              title: current && action.message !== "" ? action.message : "git " + label,
+              style: buttonStyle,
+              children: label + suffix,
             },
-            "fetch",
-          ),
-        );
+            id,
+          );
+        });
+        rowChildren.push(jsx("span", { style: STYLES.actions, children: buttons }, "actions"));
       }
 
       return jsxs(
