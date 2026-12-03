@@ -62,6 +62,30 @@ window.__ModuleLoader__.load({
         opacity: "0.35",
         padding: "0 8px",
       },
+      action: {
+        flexShrink: "0",
+        alignSelf: "center",
+        marginLeft: "auto",
+        height: "18px",
+        padding: "0 6px",
+        border: "1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.35))",
+        borderRadius: "4px",
+        background: "transparent",
+        color: "inherit",
+        font: "inherit",
+        lineHeight: "16px",
+        cursor: "pointer",
+      },
+      actionRunning: {
+        cursor: "default",
+        opacity: "0.55",
+      },
+      actionOk: {
+        color: "var(--dsw-alias-label-primary, #d4d6da)",
+      },
+      actionFailed: {
+        color: "var(--dsw-alias-state-error, #e06c75)",
+      },
     };
 
     /**
@@ -174,6 +198,18 @@ window.__ModuleLoader__.load({
         return undefined;
       });
       const [git, setGit] = react.useState(null);
+      // The fetch button: "idle" until clicked, then running / ok / failed until
+      // the badge resets. `refreshToken` re-runs the status effect right away so
+      // ahead/behind reflects the fetch without waiting for the next poll.
+      const [fetchRun, setFetchRun] = react.useState({ state: "idle", message: "" });
+      const [refreshToken, setRefreshToken] = react.useState(0);
+      const resetTimer = react.useRef(undefined);
+      react.useEffect(
+        () => () => {
+          if (resetTimer.current !== undefined) clearTimeout(resetTimer.current);
+        },
+        [],
+      );
 
       react.useEffect(() => {
         if (typeof cwd !== "string" || cwd.length === 0) {
@@ -239,6 +275,47 @@ window.__ModuleLoader__.load({
           stop();
           document.removeEventListener("visibilitychange", onVisibility);
         };
+      }, [cwd, refreshToken]);
+
+      /** Run `git fetch --prune` once, then show the outcome for a few seconds. */
+      const runFetch = react.useCallback(async () => {
+        if (typeof cwd !== "string" || cwd.length === 0) return;
+        if (resetTimer.current !== undefined) {
+          clearTimeout(resetTimer.current);
+          resetTimer.current = undefined;
+        }
+        setFetchRun({ state: "running", message: "" });
+        let outcome;
+        try {
+          const response = await fetch(apiUrl("statusline/fetch"), {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cwd }),
+          });
+          const data = await response.json().catch(() => undefined);
+          if (data !== undefined && data.ok === true) {
+            outcome = { state: "ok", message: String(data.message ?? "fetch complete") };
+            setRefreshToken((value) => value + 1);
+          } else {
+            outcome = {
+              state: "failed",
+              message:
+                data !== undefined && typeof data.message === "string"
+                  ? data.message
+                  : data !== undefined && typeof data.error === "string"
+                    ? data.error
+                    : "HTTP " + String(response.status),
+            };
+          }
+        } catch (error) {
+          outcome = { state: "failed", message: String(error) };
+        }
+        setFetchRun(outcome);
+        resetTimer.current = setTimeout(() => {
+          resetTimer.current = undefined;
+          setFetchRun({ state: "idle", message: "" });
+        }, 4000);
       }, [cwd]);
 
       // Render self-check: report what is actually shown to the Host when it
@@ -443,6 +520,42 @@ window.__ModuleLoader__.load({
         if (index > 0) rowChildren.push(jsx("span", { style: STYLES.separator, children: "·" }, "sep" + String(index)));
         rowChildren.push(part);
       });
+
+      // The fetch button sits at the right end, inside the repository only: it is
+      // the one control on this row, so it keeps its own state badge.
+      if (inRepo) {
+        const fetchLabel =
+          fetchRun.state === "running"
+            ? "fetching"
+            : fetchRun.state === "ok"
+              ? "fetch ✓"
+              : fetchRun.state === "failed"
+                ? "fetch ✕"
+                : "fetch";
+        const fetchStyle = {
+          ...STYLES.action,
+          ...(fetchRun.state === "running" ? STYLES.actionRunning : null),
+          ...(fetchRun.state === "ok" ? STYLES.actionOk : null),
+          ...(fetchRun.state === "failed" ? STYLES.actionFailed : null),
+        };
+        rowChildren.push(
+          jsx(
+            "button",
+            {
+              type: "button",
+              "data-dsh-statusline": "fetch",
+              disabled: fetchRun.state === "running",
+              onClick: () => {
+                void runFetch();
+              },
+              title: fetchRun.message !== "" ? fetchRun.message : "git fetch --prune",
+              style: fetchStyle,
+              children: fetchLabel,
+            },
+            "fetch",
+          ),
+        );
+      }
 
       return jsxs(
         "div",

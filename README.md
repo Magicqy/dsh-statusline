@@ -14,6 +14,10 @@ One line at the bottom of DeepSeek Harness: the current session's git branch, wo
 
 Outside a repository it shows the directory and "not a git repository". If `git` is missing or does not answer within 5 seconds, the row says `git not found` or `git timed out` instead of pretending the directory is not a repository. The row appears only while a session with a working directory is open; the empty start screen has nothing to show.
 
+## Fetch button
+
+Inside a repository the row ends with a `fetch` button. It runs `git fetch --prune` in the session's directory and reports `fetch ✓` or `fetch ✕` for four seconds, with git's own output in the tooltip. A successful fetch re-reads the row immediately, so `↑a ↓b` reflects the new remote-tracking refs without waiting for the next poll.
+
 ## Install
 
 The plugin is distributed from this repository.
@@ -36,13 +40,14 @@ Then restart DeepSeek Harness: a page refresh reloads the browser half but does 
 
 ## Requirements
 
-- `git` on PATH. Only read-only commands run, with a 5 s timeout; a missing or slow `git` is reported as such instead of being shown as "not a git repository".
+- `git` on PATH. The row itself runs only read-only commands, with a 5 s timeout; a missing or slow `git` is reported as such instead of being shown as "not a git repository". The `fetch` button runs `git fetch --prune`, which updates remote-tracking refs.
 - DSH `0.2.2-rc.x`; developed and tested on `0.2.2-rc.5`. The client reads the sessions store shape (`retainedBy`, `projectionsBySession`), so a future release may need an update.
 
 ## Privacy
 
-- Read-only git: `rev-parse` and `status --porcelain=v2`.
-- Two routes under the harness's normal same-origin authentication: `GET /api/statusline/git?cwd=<absolute path>` and `POST /api/statusline/report`.
+- Read-only git for the row: `rev-parse` and `status --porcelain=v2`.
+- `git fetch --prune` only when you click the `fetch` button.
+- Three routes under the harness's normal same-origin authentication: `GET /api/statusline/git?cwd=<absolute path>`, `POST /api/statusline/fetch`, and `POST /api/statusline/report`.
 - Nothing is written to disk unless `DSH_STATUSLINE_REPORT=1` is set, in which case the self-check log goes to the OS temp directory.
 
 ## Uninstall

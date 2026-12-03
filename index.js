@@ -198,6 +198,67 @@ async function collectCached(cwd) {
   return promise;
 }
 
+/** Upper bound for one `git fetch`; the button reports a timeout rather than hanging. */
+const FETCH_TIMEOUT_MS = 60000;
+
+/**
+ * Whether a requested working directory may be handed to git.
+ * Reject UNC and device paths before git touches them: on Windows those send
+ * SMB/device requests the status line has no business making.
+ * @param {unknown} cwd - candidate path from the browser.
+ * @returns {boolean}
+ */
+function isUsableCwd(cwd) {
+  return (
+    typeof cwd === "string" &&
+    cwd.length > 0 &&
+    cwd.length <= 4096 &&
+    isAbsolute(cwd) &&
+    !cwd.includes("\0") &&
+    !(process.platform === "win32" && cwd.startsWith("\\\\"))
+  );
+}
+
+/**
+ * Run `git fetch --prune` in one working directory. This is the only command
+ * the status line runs that changes anything: it updates remote-tracking refs.
+ * @param {string} cwd - session working directory.
+ * @returns {Promise<{ ok: boolean, code: number|null, message: string }>} outcome
+ *   with a short human-readable message, never a rejected promise.
+ */
+function fetchRemote(cwd) {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-C", cwd, "fetch", "--prune"],
+      {
+        timeout: FETCH_TIMEOUT_MS,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: "utf8",
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          const output = [stdout, stderr]
+            .map((value) => String(value ?? "").trim())
+            .filter((value) => value.length > 0)
+            .join("\n");
+          resolve({ ok: true, code: 0, message: output.length > 0 ? output.slice(0, 2000) : "fetch complete" });
+          return;
+        }
+        const missing = error.code === "ENOENT";
+        const timedOut = error.killed === true || typeof error.signal === "string";
+        const detail = String(stderr ?? "").trim() || String(error.message ?? "");
+        resolve({
+          ok: false,
+          code: typeof error.code === "number" ? error.code : null,
+          message: missing ? "git not found" : timedOut ? "fetch timed out" : detail.slice(0, 2000),
+        });
+      },
+    );
+  });
+}
+
 /**
  * Build a JSON response.
  * @param {unknown} body - content to serialize.
@@ -228,19 +289,7 @@ export function apply(ctx) {
         fetch: async (request) => {
           const url = new URL(request.url);
           const cwd = url.searchParams.get("cwd");
-          // Reject UNC and device paths before git touches them: on Windows those
-          // send SMB/device requests the status line has no business making.
-          const unsafeWindowsPath = process.platform === "win32" && cwd !== null && cwd.startsWith("\\\\");
-          if (
-            cwd === null ||
-            cwd.length === 0 ||
-            cwd.length > 4096 ||
-            !isAbsolute(cwd) ||
-            unsafeWindowsPath ||
-            cwd.includes("\0")
-          ) {
-            return json({ error: "invalid-cwd" }, 400);
-          }
+          if (!isUsableCwd(cwd)) return json({ error: "invalid-cwd" }, 400);
           try {
             return json(await collectCached(cwd));
           } catch (error) {
@@ -249,6 +298,29 @@ export function apply(ctx) {
         },
       }),
     "statusline: git status route",
+  );
+
+  // The fetch button: one `git fetch --prune` in the session's directory.
+  ctx.effect(
+    () =>
+      ctx.connection.fetch.register({
+        path: "/api/statusline/fetch",
+        methods: ["POST"],
+        requestBody: "buffered",
+        fetch: async (request) => {
+          let body;
+          try {
+            body = await request.json();
+          } catch {
+            return json({ error: "invalid-body" }, 400);
+          }
+          const cwd = body !== null && typeof body === "object" ? body.cwd : undefined;
+          if (!isUsableCwd(cwd)) return json({ error: "invalid-cwd" }, 400);
+          const result = await fetchRemote(cwd);
+          return json(result, result.ok ? 200 : 502);
+        },
+      }),
+    "statusline: fetch route",
   );
 
   // Render self-check route, registered only while the opt-in log is enabled.

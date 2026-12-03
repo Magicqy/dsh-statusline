@@ -1,7 +1,7 @@
 {
   "name": "dsh-statusline",
-  "version": "0.1.2",
-  "description": "A bottom status line for DeepSeek Harness: git branch, worktree, working directory, modified / added / untracked / deleted counts and ahead/behind.",
+  "version": "0.1.3",
+  "description": "A bottom status line for DeepSeek Harness: git branch, worktree, working directory, modified / added / untracked / deleted counts, ahead/behind, and a fetch button.",
   "type": "module",
   "main": "index.js",
   "exports": {
