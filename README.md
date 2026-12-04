@@ -16,7 +16,11 @@ Outside a repository it shows the directory and "not a git repository". If `git`
 
 ## Action buttons
 
-The row ends with the buttons you configure. Each runs in the session's directory and reports `✓` or `✕` for four seconds, with the command's output in the tooltip; a successful action re-reads the row immediately, so `↑a ↓b` reflects it without waiting for the next poll. Only one command runs at a time.
+The row ends with the buttons you configure. Each runs in the session's directory and shows an immediate success or failure notice, including a short message and a **Details** button. The notice disappears after six seconds. If an action fails, the row also keeps a **⚠ Error** button for that session and working directory, so the result can be inspected after the notice has gone. Details show the configured command, exit code, directory, and command output (up to 16 Ki characters, preserving the head and tail with a truncation marker). Close the details without clearing the error, or choose **Clear error**; successfully retrying the same action also clears it. An unrelated successful action does not hide the previous failure. This history is kept in the current page, not persisted to disk.
+
+Known unavailable operations have a disabled button with the reason in its tooltip, for example an ordinary `git pull` when the current branch has no upstream. Explicit remote/branch arguments and custom commands are not guessed from a button's label. The plugin does not establish upstream tracking or publish a branch automatically. The host also checks the known preconditions before running an action, in case the Git state changed after the row was refreshed.
+
+Only one command runs at a time. The row re-reads Git state after every result (including failures), since an earlier step of a composite action might already have changed the repository.
 
 ## Configure the buttons
 
@@ -41,13 +45,13 @@ The plugin ships with [actions.sample.yml](./actions.sample.yml), a copyable exa
         timeoutMs: 300000
 ```
 
-`sync` fetches and fast-forwards the current branch to its configured upstream. It fails if the branch has no upstream or has diverged, rather than rebasing or creating a merge commit. Neither action pushes to a remote.
+`sync` fetches and fast-forwards the current branch to its configured upstream. When the current branch is known to have no upstream, the button is disabled; if the branch has diverged, the fast-forward step fails and the command output is available in Details. Neither action pushes to a remote.
 
 `command` is a plain argv — the program first, then its arguments. Nothing is tied to git: the plugin runs the program in the session's directory without a shell, so a pipeline or a shell builtin has to be spelled out, for example `[pwsh, -NoProfile, -Command, "git fetch; git rebase origin/main"]`.
 
 ### Composite commands
 
-An action with `steps` instead of `command` runs several argv commands in order: each step starts only when the previous one exited 0, the first failure stops the sequence, and `timeoutMs` bounds the whole sequence rather than each step. The tooltip shows each step's heading and output, plus which step failed:
+An action with `steps` instead of `command` runs several argv commands in order: each step starts only when the previous one exited 0, the first failure stops the sequence, and `timeoutMs` bounds the whole sequence rather than each step. Details show each step's heading and output, plus which step failed:
 
 ```
 [1/2] git fetch --prune
@@ -121,7 +125,7 @@ Then restart DeepSeek Harness: a page refresh reloads the browser half but does 
 
 ## Privacy
 
-- Read-only git for the row: `rev-parse` and `status --porcelain=v2`.
+- Read-only Git for the row: `rev-parse`, `status --porcelain=v2`, `remote`, and configuration inspection for preflight hints. Raw Git configuration is not included in the browser response.
 - The `command` of a button runs only when you click it; the default `fetch` button is configured in the bundle and does not run automatically.
 - Reads the effective Loader `actions` config (bundle defaults with profile overrides); the plugin itself writes nothing outside the OS temp directory.
 - Three routes under the harness's normal same-origin authentication: `GET /api/statusline/git?cwd=<absolute path>`, `POST /api/statusline/action`, and `POST /api/statusline/report`.
@@ -133,7 +137,7 @@ Remove it in the plugin manager, or `dsh plugin --profile <profile> remove dsh-s
 
 ## Development
 
-`index.js` is the Host half (Node built-ins only) and `client.js` the browser half, which claims the `shell.bottom` slot and reads `react` from the host module loader.
+`index.js` is the Host half (Node built-ins only) and `client.js` the browser half, which claims the `shell.bottom` slot and reads `react` from the host module loader. Run `npm test` for the local host and client feedback tests (no dependency installation or network required).
 
 Edit the files in a checkout directly: a page refresh reloads `client.js`, while a change to `index.js` needs a DSH restart. To test the packaged form instead of a linked checkout, install this repository into a disposable profile with `dsh plugin --profile <profile> add <absolute path>`.
 

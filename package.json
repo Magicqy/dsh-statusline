@@ -1,8 +1,11 @@
 {
   "name": "dsh-statusline",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "A bottom status line for DeepSeek Harness: git branch, worktree, working directory, change counts, ahead/behind, and a user-configured row of arbitrary command buttons.",
   "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "main": "index.js",
   "exports": {
     ".": "./index.js",

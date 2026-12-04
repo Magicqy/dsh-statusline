@@ -92,7 +92,130 @@ window.__ModuleLoader__.load({
       actionFailed: {
         color: "var(--dsw-alias-state-error, #e06c75)",
       },
+      feedback: {
+        position: "fixed",
+        right: "12px",
+        bottom: "36px",
+        zIndex: 1000,
+        width: "min(480px, calc(100vw - 24px))",
+        maxHeight: "calc(100vh - 48px)",
+        overflowY: "auto",
+        boxSizing: "border-box",
+        padding: "12px",
+        border: "1px solid var(--dsw-alias-border-l2, #656971)",
+        borderRadius: "8px",
+        background: "var(--dsw-alias-bg-card, var(--dsw-alias-bg-base, Canvas))",
+        color: "var(--dsw-alias-label-primary, CanvasText)",
+        boxShadow: "0 4px 20px rgba(0,0,0,0.22)",
+        fontSize: "13px",
+        lineHeight: "1.5",
+        textAlign: "left",
+        whiteSpace: "normal",
+        overflowWrap: "anywhere",
+      },
+      feedbackHeader: {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "8px",
+        marginBottom: "6px",
+      },
+      feedbackControls: {
+        display: "flex",
+        flexWrap: "wrap",
+        gap: "8px",
+        justifyContent: "flex-end",
+        marginTop: "8px",
+      },
+      feedbackButton: {
+        padding: "3px 8px",
+        border: "1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.5))",
+        borderRadius: "4px",
+        color: "inherit",
+        background: "transparent",
+        font: "inherit",
+        cursor: "pointer",
+      },
+      feedbackOutput: {
+        maxHeight: "min(40vh, 320px)",
+        overflow: "auto",
+        whiteSpace: "pre-wrap",
+        overflowWrap: "anywhere",
+        userSelect: "text",
+        margin: "6px 0 0",
+        padding: "8px",
+        border: "1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3))",
+        borderRadius: "4px",
+        fontSize: "12px",
+        lineHeight: "1.5",
+      },
     };
+
+    /** Keep short notifications readable; the complete bounded output stays in details. */
+    function outcomeSummary(outcome) {
+      const text = outcome.failure || outcome.message || (outcome.state === "ok" ? "Done" : "No command output");
+      const lines = text.split(/\r?\n/u).map((part) => part.trim()).filter(Boolean);
+      // In a composite transcript the first line may only name a successful
+      // earlier step. Prefer a Git error when one is available.
+      const errorLine = outcome.state === "failed" ? lines.find((part) => /^(?:fatal|error):/iu.test(part)) : undefined;
+      const line = errorLine || lines.find((part) => !/^\[\d+\/\d+\]/u.test(part)) || lines[0] || text;
+      return line.length > 180 ? line.slice(0, 177) + "…" : line;
+    }
+
+    function resultTitle(outcome) {
+      return (outcome.state === "failed" ? "✕ " : "✓ ") + outcome.label + (outcome.state === "failed" ? " failed" : " succeeded");
+    }
+
+    function feedbackButton(label, onClick) {
+      return jsx("button", { type: "button", style: STYLES.feedbackButton, onClick, children: label });
+    }
+
+    function ActionNotice({ outcome, onDetails, onClose }) {
+      const failed = outcome.state === "failed";
+      return jsxs("div", {
+        style: STYLES.feedback,
+        "data-dsh-statusline": "action-notice",
+        children: [
+          jsxs("div", {
+            style: STYLES.feedbackHeader,
+            children: [
+              jsx("strong", { style: failed ? STYLES.actionFailed : undefined, children: resultTitle(outcome) }),
+              feedbackButton("Dismiss", onClose),
+            ],
+          }),
+          jsx("div", { role: failed ? "alert" : "status", "aria-label": resultTitle(outcome), children: outcomeSummary(outcome) }),
+          jsx("div", { style: STYLES.feedbackControls, children: feedbackButton("Details", onDetails) }),
+        ],
+      });
+    }
+
+    function ActionDetails({ outcome, onClose, onClear }) {
+      return jsxs("div", {
+        role: "dialog",
+        "aria-label": resultTitle(outcome),
+        "data-dsh-statusline": "action-details",
+        style: STYLES.feedback,
+        children: [
+          jsxs("div", {
+            style: STYLES.feedbackHeader,
+            children: [
+              jsx("strong", { style: outcome.state === "failed" ? STYLES.actionFailed : undefined, children: resultTitle(outcome) }),
+              feedbackButton("Close", onClose),
+            ],
+          }),
+          jsx("div", { children: "Directory: " + outcome.cwd }),
+          jsx("div", { children: "Exit code: " + (outcome.code === null ? "—" : String(outcome.code)) }),
+          outcome.command ? jsxs(react.Fragment, { children: [
+            jsx("div", { children: "Command:" }),
+            jsx("pre", { style: STYLES.feedbackOutput, tabIndex: 0, "aria-label": "Configured command", children: outcome.command }),
+          ] }) : null,
+          outcome.failure && outcome.failure !== outcome.message ? jsx("div", { children: outcome.failure }) : null,
+          jsx("div", { style: { marginTop: "6px" }, children: "Output:" }),
+          jsx("pre", { style: STYLES.feedbackOutput, tabIndex: 0, "aria-label": "Command output", children: outcome.message || "No command output" }),
+          onClear ? jsx("div", { style: STYLES.feedbackControls, children: feedbackButton("Clear error", onClear) }) : null,
+        ],
+      });
+    }
 
     /**
      * Pick the session the main view holds. The slot lives in the root scope, so
@@ -131,18 +254,6 @@ window.__ModuleLoader__.load({
       const segment = index === -1 ? trimmed : trimmed.slice(index + 1);
       // A filesystem root ("/", "C:\") has no last segment; show the path instead of nothing.
       return segment.length > 0 ? segment : value;
-    }
-
-    /**
-     * Whether two paths point at the same directory, ignoring separators and case.
-     * @param {unknown} a - path A.
-     * @param {unknown} b - path B.
-     * @returns {boolean}
-     */
-    function samePath(a, b) {
-      if (typeof a !== "string" || typeof b !== "string") return false;
-      const norm = (value) => value.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
-      return norm(a) === norm(b);
     }
 
     /**
@@ -204,18 +315,52 @@ window.__ModuleLoader__.load({
         return undefined;
       });
       const [git, setGit] = react.useState(null);
-      // The action buttons: one shared state so only one git mutation runs at a
-      // time. `refreshToken` re-runs the status effect right away so ahead/behind
-      // reflects the action without waiting for the next poll.
-      const [action, setAction] = react.useState({ id: "", state: "idle", message: "" });
+      const contextKey = JSON.stringify([sessionId ?? null, cwd ?? null]);
+      // An in-flight command is exclusive across session switches; its feedback
+      // belongs only to the session/directory that launched it.
+      const [running, setRunning] = react.useState(null);
+      const runningRef = react.useRef(false);
+      const [failures, setFailures] = react.useState(() => new Map());
+      const [notice, setNotice] = react.useState(null);
+      const [details, setDetails] = react.useState(null);
       const [refreshToken, setRefreshToken] = react.useState(0);
-      const resetTimer = react.useRef(undefined);
-      react.useEffect(
-        () => () => {
-          if (resetTimer.current !== undefined) clearTimeout(resetTimer.current);
-        },
-        [],
-      );
+      const noticeTimer = react.useRef(undefined);
+      const mounted = react.useRef(true);
+      react.useEffect(() => {
+        mounted.current = true;
+        return () => {
+          mounted.current = false;
+          if (noticeTimer.current !== undefined) clearTimeout(noticeTimer.current);
+        };
+      }, []);
+      const dismissNotice = react.useCallback(() => {
+        if (noticeTimer.current !== undefined) clearTimeout(noticeTimer.current);
+        noticeTimer.current = undefined;
+        setNotice(null);
+      }, []);
+      const showDetails = react.useCallback((outcome) => {
+        dismissNotice();
+        setDetails(outcome);
+      }, [dismissNotice]);
+      const closeDetails = react.useCallback(() => setDetails(null), []);
+      const clearFailure = react.useCallback((outcome) => {
+        setFailures((previous) => {
+          if (previous.get(outcome.contextKey) !== outcome) return previous;
+          const next = new Map(previous);
+          next.delete(outcome.contextKey);
+          return next;
+        });
+        closeDetails();
+      }, [closeDetails]);
+      const visibleDetails = details?.contextKey === contextKey ? details : null;
+      react.useEffect(() => {
+        if (visibleDetails === null) return undefined;
+        const onKeyDown = (event) => {
+          if (event.key === "Escape") closeDetails();
+        };
+        document.addEventListener("keydown", onKeyDown);
+        return () => document.removeEventListener("keydown", onKeyDown);
+      }, [visibleDetails, closeDetails]);
 
       react.useEffect(() => {
         if (typeof cwd !== "string" || cwd.length === 0) {
@@ -241,7 +386,7 @@ window.__ModuleLoader__.load({
             const data = await response.json();
             if (!cancelled && !abortRequested) setGit(data);
           } catch (error) {
-            if (!cancelled && !abortRequested) setGit({ error: String(error) });
+            if (!cancelled && !abortRequested) setGit({ cwd, error: String(error) });
           } finally {
             inFlight = false;
             controller = null;
@@ -283,14 +428,14 @@ window.__ModuleLoader__.load({
         };
       }, [cwd, refreshToken]);
 
-      /** Run one git action once, then show the outcome for a few seconds. */
-      const runAction = react.useCallback(async (id) => {
-        if (typeof cwd !== "string" || cwd.length === 0) return;
-        if (resetTimer.current !== undefined) {
-          clearTimeout(resetTimer.current);
-          resetTimer.current = undefined;
-        }
-        setAction({ id, state: "running", message: "" });
+      /** Run once, announce the result, and retain the latest failure for this context. */
+      const runAction = react.useCallback(async ({ id, label, disabledReason }) => {
+        if (typeof cwd !== "string" || cwd.length === 0 || disabledReason || runningRef.current) return;
+        runningRef.current = true;
+        dismissNotice();
+        closeDetails();
+        const started = { contextKey, cwd, id, label };
+        setRunning(started);
         let outcome;
         try {
           const response = await fetch(apiUrl("statusline/action"), {
@@ -300,30 +445,40 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ cwd, id }),
           });
           const data = await response.json().catch(() => undefined);
-          if (data !== undefined && data.ok === true) {
-            outcome = { id, state: "ok", message: String(data.message ?? "done") };
-            setRefreshToken((value) => value + 1);
-          } else {
-            outcome = {
-              id,
-              state: "failed",
-              message:
-                data !== undefined && typeof data.message === "string"
-                  ? data.message
-                  : data !== undefined && typeof data.error === "string"
-                    ? data.error
-                    : "HTTP " + String(response.status),
-            };
-          }
+          const ok = response.ok && data?.ok === true;
+          outcome = {
+            ...started,
+            state: ok ? "ok" : "failed",
+            code: typeof data?.code === "number" ? data.code : null,
+            command: typeof data?.command === "string" ? data.command : "",
+            failure: typeof data?.failure === "string" ? data.failure : "",
+            message: typeof data?.message === "string" && data.message.length > 0
+              ? data.message
+              : typeof data?.error === "string"
+                ? data.error
+                : ok ? "Done" : "HTTP " + String(response.status),
+          };
         } catch (error) {
-          outcome = { id, state: "failed", message: String(error) };
+          outcome = { ...started, state: "failed", code: null, command: "", failure: "", message: String(error) };
+        } finally {
+          runningRef.current = false;
         }
-        setAction(outcome);
-        resetTimer.current = setTimeout(() => {
-          resetTimer.current = undefined;
-          setAction({ id: "", state: "idle", message: "" });
-        }, 4000);
-      }, [cwd]);
+        if (!mounted.current) return;
+        setRunning(null);
+        // Even a failed composite action can have changed refs in an earlier step.
+        setRefreshToken((value) => value + 1);
+        setFailures((previous) => {
+          if (outcome.state === "ok" && previous.get(contextKey)?.id !== id) return previous;
+          const next = new Map(previous);
+          next.delete(contextKey);
+          if (outcome.state === "failed") next.set(contextKey, outcome);
+          // Bound retained output while allowing users to return to recent sessions.
+          if (next.size > 32) next.delete(next.keys().next().value);
+          return next;
+        });
+        setNotice(outcome);
+        noticeTimer.current = setTimeout(dismissNotice, 6000);
+      }, [cwd, contextKey, dismissNotice, closeDetails]);
 
       // Render self-check: report what is actually shown to the Host when it
       // changes, so the rendering can be checked without watching the window.
@@ -358,15 +513,18 @@ window.__ModuleLoader__.load({
 
       // Use a git result only when it was fetched for this exact cwd, so switching
       // directories cannot briefly show the previous directory's data.
-      const ready = git !== null && samePath(git.cwd, cwd);
+      // The route echoes the requested cwd exactly, including case.
+      const ready = git !== null && git.cwd === cwd;
       const inRepo = ready && git.inRepo === true;
       // The Host owns the action list; an empty list means no buttons are configured.
-      const actionList = git !== null && Array.isArray(git.actions) ? git.actions : [];
+      const actionList = ready && Array.isArray(git.actions) ? git.actions : [];
+      const currentFailure = failures.get(contextKey) ?? null;
+      const visibleNotice = notice?.contextKey === contextKey && visibleDetails === null ? notice : null;
       // A failed `git status` is neither clean nor dirty; say so instead of showing 0.
-      const statusFailed = git !== null && typeof git.statusUnavailable === "string" ? git.statusUnavailable : null;
+      const statusFailed = ready && typeof git.statusUnavailable === "string" ? git.statusUnavailable : null;
       // Tell "still loading", "git is unusable" and "no repository" apart: a missing
       // git or a dead route must not read as an empty session.
-      const unavailable = git !== null && typeof git.unavailable === "string" ? git.unavailable : null;
+      const unavailable = ready && typeof git.unavailable === "string" ? git.unavailable : null;
       const failureText =
         unavailable === "git-missing"
           ? "git not found"
@@ -374,7 +532,7 @@ window.__ModuleLoader__.load({
             ? "git timed out"
             : unavailable !== null
               ? "git unavailable"
-              : git !== null && typeof git.error === "string"
+              : ready && typeof git.error === "string"
                 ? "git unavailable"
                 : null;
       const failureTitle =
@@ -533,55 +691,84 @@ window.__ModuleLoader__.load({
       // The action buttons sit at the right end once the Host reports the row:
       // commands are user-defined, so they do not require a repository. One
       // shared busy state keeps two commands from racing.
-      if (actionList.length > 0) {
-        const busy = action.state === "running";
-        const buttons = actionList.map(({ id, label }) => {
-          const current = action.id === id;
-          const suffix =
-            current && action.state === "running"
-              ? "…"
-              : current && action.state === "ok"
-                ? " ✓"
-                : current && action.state === "failed"
-                  ? " ✕"
-                  : "";
+      if (actionList.length > 0 || currentFailure !== null) {
+        const busy = running !== null;
+        const buttons = actionList.map((item) => {
+          const { id, label } = item;
+          const blocked = typeof item.disabledReason === "string" && item.disabledReason.length > 0;
+          const isRunning = running?.contextKey === contextKey && running.id === id;
+          const latest = visibleNotice?.id === id ? visibleNotice : currentFailure?.id === id ? currentFailure : null;
+          const suffix = isRunning ? "…" : latest?.state === "ok" ? " ✓" : latest?.state === "failed" ? " ✕" : "";
+          const title = blocked ? item.disabledReason : busy ? "An action is running" : latest ? outcomeSummary(latest) : "Run " + label;
           const buttonStyle = {
             ...STYLES.action,
-            ...(busy ? STYLES.actionRunning : null),
-            ...(current && action.state === "ok" ? STYLES.actionOk : null),
-            ...(current && action.state === "failed" ? STYLES.actionFailed : null),
+            ...(busy || blocked ? STYLES.actionRunning : null),
+            ...(blocked ? { pointerEvents: "none" } : null),
+            ...(latest?.state === "ok" ? STYLES.actionOk : null),
+            ...(latest?.state === "failed" ? STYLES.actionFailed : null),
           };
-          return jsx(
-            "button",
-            {
-              type: "button",
-              "data-dsh-statusline": id,
-              disabled: busy,
-              onClick: () => {
-                void runAction(id);
-              },
-              title: current && action.message !== "" ? action.message : "git " + label,
-              style: buttonStyle,
-              children: label + suffix,
-            },
-            id,
-          );
+          const button = jsx("button", {
+            type: "button",
+            "data-dsh-statusline": id,
+            disabled: busy || blocked,
+            onClick: () => { void runAction(item); },
+            title,
+            "aria-label": blocked ? label + ": " + title : undefined,
+            style: buttonStyle,
+            children: label + suffix,
+          });
+          // Disabled native buttons do not reliably expose tooltips; the wrapper
+          // also makes the reason reachable by keyboard or screen reader.
+          return jsx("span", {
+            style: { display: "inline-flex", flexShrink: 0 },
+            title,
+            tabIndex: blocked ? 0 : undefined,
+            "aria-label": blocked ? label + ": " + title : undefined,
+            children: button,
+          }, id);
         });
+        if (currentFailure !== null) {
+          const title = "Last action failed: " + currentFailure.label + ". View details";
+          buttons.push(jsx("button", {
+            type: "button",
+            "data-dsh-statusline": "last-error",
+            title,
+            "aria-label": title,
+            "aria-expanded": visibleDetails === currentFailure,
+            style: { ...STYLES.action, ...STYLES.actionFailed },
+            onClick: () => {
+              if (visibleDetails === currentFailure) closeDetails();
+              else showDetails(currentFailure);
+            },
+            children: "⚠ Error",
+          }, "feedback:error"));
+        }
         rowChildren.push(jsx("span", { style: STYLES.actions, children: buttons }, "actions"));
       }
 
-      return jsxs(
-        "div",
-        {
-          style: STYLES.root,
-          "data-dsh-statusline": "root",
-          role: "group",
-          "aria-label": accessibleLabel,
-          title: titleParts.join(" · "),
-          children: rowChildren,
-        },
-        "statusline",
-      );
+      // Fixed feedback is a sibling of the clipped, 26px status bar.
+      return jsxs(react.Fragment, {
+        children: [
+          jsxs("div", {
+            style: STYLES.root,
+            "data-dsh-statusline": "root",
+            role: "group",
+            "aria-label": accessibleLabel,
+            title: titleParts.join(" · "),
+            children: rowChildren,
+          }, "statusline"),
+          visibleNotice === null ? null : jsx(ActionNotice, {
+            outcome: visibleNotice,
+            onDetails: () => showDetails(visibleNotice),
+            onClose: dismissNotice,
+          }),
+          visibleDetails === null ? null : jsx(ActionDetails, {
+            outcome: visibleDetails,
+            onClose: closeDetails,
+            onClear: currentFailure === visibleDetails ? () => clearFailure(visibleDetails) : undefined,
+          }),
+        ],
+      });
     }
 
     /**

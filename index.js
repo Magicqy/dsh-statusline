@@ -2,7 +2,7 @@
 // configured on the row's `actions`, handing both to the browser half through
 // exact Fetch routes on Connection. Only Node built-ins are used, so the plugin
 // loads from a file URL with no resolution dependencies of its own.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { appendFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { tmpdir } from "node:os";
@@ -145,7 +145,7 @@ function git(cwd, args) {
 /**
  * Parse `status --porcelain=v2 --branch` output into modified/added/deleted counts.
  * @param {string|null} output - git stdout.
- * @returns {{ branch?: string, detached?: boolean, oid?: string, ahead?: number, behind?: number, dirty?: boolean, files?: number, modified?: number, added?: number, untracked?: number, deleted?: number }}
+ * @returns {{ branch?: string, upstream?: string, detached?: boolean, oid?: string, ahead?: number, behind?: number, dirty?: boolean, files?: number, modified?: number, added?: number, untracked?: number, deleted?: number }}
  */
 function parseStatus(output) {
   if (output === null) return {};
@@ -157,6 +157,8 @@ function parseStatus(output) {
       else result.branch = value;
     } else if (line.startsWith("# branch.oid ")) {
       result.oid = line.slice("# branch.oid ".length).trim();
+    } else if (line.startsWith("# branch.upstream ")) {
+      result.upstream = line.slice("# branch.upstream ".length).trim();
     } else if (line.startsWith("# branch.ab ")) {
       const match = /^# branch\.ab \+(\d+) -(\d+)/.exec(line);
       if (match) {
@@ -181,24 +183,44 @@ function parseStatus(output) {
   return result;
 }
 
+// Internal config hints never leave the Host in the status response. A remote
+// name list alone does not cover local ('.') or URL-valued branch defaults.
+const CONFIG_HINTS = Symbol("configHints");
+
+function configHints(output, branch) {
+  if (output === null) return null;
+  const entries = output.split("\0").filter(Boolean).map((entry) => entry.split(/\n(.*)/su, 2));
+  const has = (key) => entries.some(([name]) => name === key);
+  return {
+    branchRemote: has(`branch.${branch}.remote`),
+    branchMerge: has(`branch.${branch}.merge`),
+    pushRemote: has(`branch.${branch}.pushremote`) || has("remote.pushdefault"),
+    // Pull can infer a merge target from a non-wildcard fetch refspec, even
+    // without branch.merge. Leave unusual configurations to Git itself.
+    explicitFetchRef: entries.some(([name, value]) => name.startsWith("remote.") && name.endsWith(".fetch") && !value?.includes("*")),
+  };
+}
+
 /**
  * Collect repository state for one working directory.
  * @param {string} cwd - session working directory.
- * @returns {Promise<object>} fields the status line needs; only cwd outside a repository.
+ * @returns {Promise<object>} fields the status line needs.
  */
 async function collect(cwd) {
   const toplevel = await git(cwd, ["rev-parse", "--show-toplevel"]);
   // A missing or unresponsive git is not "not a repository": report it apart so the
   // row can say what is actually wrong.
   if (toplevel.failure === "git-missing" || toplevel.failure === "git-timeout") {
-    return { cwd, inRepo: false, unavailable: toplevel.failure };
+    return { cwd, inRepo: false, upstream: null, hasRemotes: null, unavailable: toplevel.failure };
   }
-  if (toplevel.stdout === null || toplevel.stdout === "") return { cwd, inRepo: false };
+  if (toplevel.stdout === null || toplevel.stdout === "") return { cwd, inRepo: false, upstream: null, hasRemotes: null };
   const top = toplevel.stdout;
 
-  const [commonDir, statusOut] = await Promise.all([
+  const [commonDir, statusOut, remoteOut, configOut] = await Promise.all([
     git(top, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
     git(top, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal"]),
+    git(top, ["remote"]),
+    git(top, ["config", "--null", "--list"]),
   ]);
 
   const status = parseStatus(statusOut.stdout);
@@ -223,6 +245,9 @@ async function collect(cwd) {
     mainWorktree,
     worktree,
     branch: status.branch ?? null,
+    upstream: status.upstream ?? null,
+    hasRemotes: remoteOut.stdout === null ? null : remoteOut.stdout !== "",
+    [CONFIG_HINTS]: configHints(configOut.stdout, status.branch),
     detached: status.detached === true,
     oid: status.oid ?? null,
     ahead: status.ahead ?? 0,
@@ -249,6 +274,8 @@ async function collectCached(cwd) {
   if (inflight !== undefined) return inflight;
   const promise = collect(cwd)
     .then((value) => {
+      // Do not resurrect an in-flight result invalidated by an action.
+      if (pending.get(cwd) !== promise) return value;
       // Timestamp after the work, so a slow run is not cached as already stale.
       cache.set(cwd, { at: Date.now(), value });
       if (cache.size > 64) {
@@ -260,7 +287,7 @@ async function collectCached(cwd) {
       return value;
     })
     .finally(() => {
-      pending.delete(cwd);
+      if (pending.get(cwd) === promise) pending.delete(cwd);
     });
   pending.set(cwd, promise);
   return promise;
@@ -322,6 +349,58 @@ function expandArgument(value, variables) {
   );
 }
 
+// Only literal, direct Git invocations with understood argument shapes are
+// eligible for predictions. Unknown flags can take a value, Git global options
+// can change the repository/config, and scripts can do anything.
+const FETCH_OPTIONS = /^(?:--(?:prune(?:-tags)?|no-prune(?:-tags)?|tags|no-tags|force|no-force|quiet|verbose|dry-run|progress|no-progress|no-write-fetch-head|write-fetch-head|no-recurse-submodules|no-auto-maintenance|no-auto-gc)|-[pqvftn])$/u;
+const PULL_OPTIONS = /^(?:--(?:ff(?:-only)?|no-ff|rebase(?:=(?:true|false|merges|interactive))?|no-rebase|autostash|no-autostash|squash|no-squash|commit|no-commit|edit|no-edit|quiet|verbose|progress|no-progress|prune|no-prune|tags|no-tags|force|allow-unrelated-histories|no-recurse-submodules|recurse-submodules(?:=(?:yes|on-demand|no))?)|-[rqvft])$/u;
+const PUSH_OPTIONS = /^(?:--(?:force|force-with-lease|no-force|quiet|verbose|dry-run|porcelain|progress|no-progress|set-upstream|atomic|no-atomic|follow-tags|no-follow-tags|verify|no-verify)|-[fqvun])$/u;
+const REVISION_OPTIONS = {
+  merge: /^(?:--(?:ff(?:-only)?|no-ff|no-edit|edit|no-commit|commit|squash|no-squash|autostash|no-autostash|quiet|verbose)|-[qv])$/u,
+  rebase: /^(?:--(?:autostash|no-autostash|interactive|rebase-merges|no-rebase-merges|keep-base|fork-point|no-fork-point|quiet|verbose)|-[iqv])$/u,
+  'rev-parse': /^--(?:verify|quiet|short)$/u,
+  'merge-base': /^--(?:all|is-ancestor|fork-point)$/u,
+  'cherry-pick': /^(?:--(?:no-commit|edit|no-edit|ff|signoff)|-[nexs])$/u,
+};
+
+function directGit(command) {
+  return command[0] === "git" || (process.platform === "win32" && command[0].toLowerCase() === "git.exe");
+}
+
+function defaultGitArgs(args, options) {
+  return args.every((arg, i) => options.test(arg) || (arg === "--" && i === args.length - 1));
+}
+
+function usesUpstreamRevision(subcommand, args) {
+  const options = Object.hasOwn(REVISION_OPTIONS, subcommand) ? REVISION_OPTIONS[subcommand] : undefined;
+  return options !== undefined && args.every((arg) => !arg.startsWith("-") || options.test(arg)) &&
+    args.some((arg) => /^(?:@\{upstream\}|@\{u\})(?:[~^]\d*)*$/u.test(arg));
+}
+
+function actionDisabledReason(action, state) {
+  if (state?.inRepo !== true || state.statusUnavailable !== null || (!state.branch && !state.detached)) return undefined;
+  const hints = state[CONFIG_HINTS];
+  if (hints == null) return undefined;
+  const upstreamMissing = !state.upstream && !hints.branchMerge;
+  const noUpstream = state.detached ? "HEAD is detached; no current branch upstream." : "The current branch has no upstream configured.";
+  let remoteReason;
+  for (const command of action.command === undefined ? action.steps : [action.command]) {
+    if (!directGit(command)) break;
+    const [, subcommand, ...args] = command;
+    const defaultPull = subcommand === "pull" && defaultGitArgs(args, PULL_OPTIONS) && !hints.explicitFetchRef;
+    if (upstreamMissing && (defaultPull || usesUpstreamRevision(subcommand, args))) return noUpstream;
+    const defaultFetch = subcommand === "fetch" && defaultGitArgs(args, FETCH_OPTIONS);
+    const defaultPush = subcommand === "push" && defaultGitArgs(args, PUSH_OPTIONS);
+    if (state.hasRemotes === false && !hints.branchRemote && (defaultFetch || (defaultPush && !hints.pushRemote))) {
+      remoteReason = "No Git remotes are configured.";
+    }
+    // Ordinary fetch is the one common predecessor known not to set branch
+    // upstream configuration. Anything else might change what the next step sees.
+    if (!defaultFetch) break;
+  }
+  return remoteReason;
+}
+
 /**
  * Run one argv once in the session directory. Never rejects: a missing program,
  * a timeout and a non-zero exit all come back as `ok: false`.
@@ -333,41 +412,76 @@ function expandArgument(value, variables) {
  */
 function execOnce(cwd, command, variables, timeoutMs) {
   return new Promise((resolve) => {
-    execFile(
-      command[0],
-      command.slice(1).map((argument) => expandArgument(argument, variables)),
-      {
-        cwd,
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
-        encoding: "utf8",
-        env: { ...process.env, ...variables },
-      },
-      (error, stdout, stderr) => {
-        const output = [stdout, stderr]
-          .map((value) => String(value ?? "").trim())
-          .filter((value) => value.length > 0)
-          .join("\n");
-        if (!error) {
-          resolve({ ok: true, code: 0, failure: null, output });
-          return;
-        }
-        const missing = error.code === "ENOENT";
-        const timedOut = error.killed === true || typeof error.signal === "string";
-        resolve({
-          ok: false,
-          code: typeof error.code === "number" ? error.code : null,
-          failure: missing ? `command not found: ${command[0]}` : timedOut ? "timed out" : null,
-          output,
-        });
-      },
-    );
+    let child;
+    try {
+      child = spawn(command[0], command.slice(1).map((argument) => expandArgument(argument, variables)), {
+        cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...variables },
+      });
+    } catch (error) {
+      resolve({ ok: false, code: null, failure: `Could not run command: ${error.code ?? "unknown error"}.`, output: "" });
+      return;
+    }
+    const stdout = captureStream(child.stdout);
+    const stderr = captureStream(child.stderr);
+    let launchError = null;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+      // Descendants may inherit these handles even after the child is killed.
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, timeoutMs);
+    child.on("error", (error) => { launchError = error; });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      const parts = [stdout(), stderr()].filter(Boolean);
+      // Give both streams room; a very long stdout must not hide stderr's
+      // diagnostic first line (or vice versa).
+      const budget = MAX_MESSAGE - (timedOut || launchError || signal ? 512 : 0);
+      const output = parts.map((part) => limitMessage(part, Math.floor((budget - parts.length + 1) / parts.length))).join("\n");
+      const ok = code === 0 && !timedOut && launchError === null;
+      const failure = timedOut ? "Timed out." : launchError?.code === "ENOENT" ? `Command not found: ${command[0]}` :
+        launchError !== null ? `Could not run command: ${launchError.code ?? "unknown error"}.` :
+          signal ? `Terminated by signal ${signal}.` : !ok && !output ? `Command exited with code ${code ?? "unknown"}.` : null;
+      resolve({ ok, code: timedOut || launchError !== null ? null : code, failure, output });
+    });
   });
 }
 
-/** Longest tooltip a button keeps; git and build output can be much longer. */
-const MAX_MESSAGE = 2000;
+/** Bound both retained process output and displayed message. */
+const MAX_MESSAGE = 16 * 1024;
+
+function captureStream(stream) {
+  let head = "";
+  let tail = "";
+  let length = 0;
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk) => {
+    length += chunk.length;
+    head += chunk.slice(0, MAX_MESSAGE - head.length);
+    tail = (tail + chunk).slice(-MAX_MESSAGE);
+  });
+  // Keep the actual head and tail even when the process emits megabytes.
+  return () => (head + (length > head.length + tail.length ? "\n… output truncated …\n" : "") +
+    tail.slice(Math.max(0, head.length + tail.length - length))).trim();
+}
+
+function limitMessage(text, max = MAX_MESSAGE) {
+  if (text.length <= max) return text;
+  const omitted = "\n… output truncated …\n";
+  const head = Math.floor((max - omitted.length) / 2);
+  return text.slice(0, head) + omitted + text.slice(-(max - omitted.length - head));
+}
+
+function displayCommand(command) {
+  return command.map((arg) => /[\s"\\]/u.test(arg) ? JSON.stringify(arg) : arg).join(" ");
+}
+
+function describeAction(action) {
+  return action.command !== undefined ? displayCommand(action.command) :
+    action.steps.map((step, index) => `[${index + 1}/${action.steps.length}] ${displayCommand(step)}`).join("\n");
+}
 
 /**
  * Run one configured action: either a single command or an ordered list of them.
@@ -376,32 +490,34 @@ const MAX_MESSAGE = 2000;
  * @param {string} cwd - working directory for the child processes.
  * @param {{ command?: string[], steps?: string[][], timeoutMs: number }} action - configured action.
  * @param {Record<string, string>} variables - context variables for the children.
- * @returns {Promise<{ ok: boolean, code: number|null, message: string }>} outcome.
+ * @returns {Promise<{ ok: boolean, code: number|null, message: string, command: string, failure: string|null }>} outcome.
  */
 async function runAction(cwd, action, variables) {
+  const command = describeAction(action);
   if (action.command !== undefined) {
     const result = await execOnce(cwd, action.command, variables, action.timeoutMs);
-    if (result.ok) return { ok: true, code: 0, message: result.output.slice(-MAX_MESSAGE) || "done" };
-    return { ok: false, code: result.code, message: (result.failure ?? result.output).slice(-MAX_MESSAGE) };
+    return { ok: result.ok, code: result.code, message: limitMessage([result.output, result.failure].filter(Boolean).join("\n")) || "done", command, failure: result.failure };
   }
   const steps = action.steps ?? [];
   const deadline = Date.now() + action.timeoutMs;
   const transcript = [];
   for (const [index, step] of steps.entries()) {
-    const heading = `[${index + 1}/${steps.length}] ${step.join(" ")}`;
+    const heading = `[${index + 1}/${steps.length}] ${displayCommand(step)}`;
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      transcript.push(`${heading}\nskipped: timed out`);
-      break;
+      const failure = `Step ${index + 1} skipped: timed out.`;
+      transcript.push(`${heading}\n${failure}`);
+      return { ok: false, code: null, message: limitMessage(transcript.join("\n")), command, failure };
     }
     const result = await execOnce(cwd, step, variables, remaining);
     transcript.push(result.output.length > 0 ? `${heading}\n${result.output}` : heading);
     if (!result.ok) {
-      transcript.push(`step ${index + 1} failed: ${result.failure ?? `exit ${result.code ?? "?"}`}`);
-      return { ok: false, code: result.code, message: transcript.join("\n").slice(-MAX_MESSAGE) };
+      const detail = `Step ${index + 1} failed: ${result.failure ?? `exit code ${result.code ?? "unknown"}`}`;
+      transcript.push(detail);
+      return { ok: false, code: result.code, message: limitMessage(transcript.join("\n")), command, failure: result.failure === null ? null : detail };
     }
   }
-  return { ok: true, code: 0, message: transcript.join("\n").slice(-MAX_MESSAGE) || "done" };
+  return { ok: true, code: 0, message: limitMessage(transcript.join("\n")) || "done", command, failure: null };
 }
 
 /**
@@ -431,7 +547,11 @@ export function apply(ctx, config = {}) {
   // edit; the HMR plugin watches that file and restarts this plugin.
   const actions = normalizeActions(config.actions);
   const findAction = (id) => actions.find((action) => action.id === id);
-  const actionSummary = () => actions.map(({ id, label }) => ({ id, label }));
+  const actionSummary = (state) => actions.map((action) => {
+    const { id, label } = action;
+    const disabledReason = actionDisabledReason(action, state);
+    return disabledReason === undefined ? { id, label } : { id, label, disabledReason };
+  });
 
   ctx.effect(
     () =>
@@ -444,7 +564,8 @@ export function apply(ctx, config = {}) {
           const cwd = url.searchParams.get("cwd");
           if (!isUsableCwd(cwd)) return json({ error: "invalid-cwd" }, 400);
           try {
-            return json({ ...(await collectCached(cwd)), actions: actionSummary() });
+            const state = await collectCached(cwd);
+            return json({ ...state, actions: actionSummary(state) });
           } catch (error) {
             return json({ error: "git-failed", message: String(error) }, 500);
           }
@@ -472,17 +593,25 @@ export function apply(ctx, config = {}) {
           if (!isUsableCwd(cwd)) return json({ error: "invalid-cwd" }, 400);
           const action = typeof id === "string" ? findAction(id) : undefined;
           if (action === undefined) return json({ error: "unknown-action" }, 404);
-          // Context comes from the same cached payload the row renders, so a
-          // button cannot act on a different directory than the one shown.
-          let state = null;
+          // Actions may be posted after the rendered summary is stale. Re-read
+          // the repository rather than trusting either the caller or the cache.
           try {
-            state = await collectCached(cwd);
-          } catch {
-            state = null;
+            let state = null;
+            try {
+              state = await collect(cwd);
+            } catch {
+              // Unknown Git state is not grounds for rejecting arbitrary actions.
+            }
+            const reason = actionDisabledReason(action, state);
+            if (reason !== undefined) return json({ ok: false, code: null, message: reason, command: describeAction(action), failure: reason }, 502);
+            const variables = contextVariables(cwd, state);
+            const result = await runAction(cwd, action, variables);
+            return json(result, result.ok ? 200 : 502);
+          } finally {
+            // A configured command may have changed another checkout too.
+            cache.clear();
+            pending.clear();
           }
-          const variables = contextVariables(cwd, state);
-          const result = await runAction(cwd, action, variables);
-          return json(result, result.ok ? 200 : 502);
         },
       }),
     "statusline: action route",
