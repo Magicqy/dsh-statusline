@@ -22,7 +22,9 @@ The row ends with the buttons you configure. Each runs in the session's director
 
 Buttons are the plugin's Loader config: the `actions` list on the `statusline` row in the profile's `cordis.patch.yml` (`$DSH_HOME/profiles/<profile>/cordis.patch.yml`). The `dsh-hmr` plugin watches that file, so saving it re-applies this plugin and the row redraws with the new buttons — no reinstall, no DSH restart. The config is per profile.
 
-Nothing is built in: without `actions`, the row has no buttons at all.
+The bundle provides one default button, `fetch` (`git fetch --prune`), so you can try actions immediately after installation. Your profile can override the entire `actions` list; set `actions: []` to hide all buttons.
+
+The plugin ships with [actions.sample.yml](./actions.sample.yml), a copyable example of one single command (`fetch`) and one composite command (`sync`). Copy its entry into your profile's `cordis.patch.yml`. If a `statusline` entry already exists, replace its `config.actions` list instead of adding a duplicate entry. The sample is not loaded automatically.
 
 ```yaml
 - id: statusline
@@ -31,26 +33,15 @@ Nothing is built in: without `actions`, the row has no buttons at all.
       - id: fetch
         label: fetch
         command: [git, fetch, --prune]
-      - id: pull
-        label: pull
-        command: [git, pull, --rebase]
-      - id: rebase
-        label: rebase
-        command: [git, rebase, origin/main]
-      - id: test
-        label: test
-        command: [npm, test]
-        timeoutMs: 300000
-      - id: open
-        label: open
-        command: [code, "${DSH_TOP}"]
       - id: sync
         label: sync
         steps:
           - [git, fetch, --prune]
-          - [git, pull, --rebase]
+          - [git, merge, --ff-only, "@{upstream}"]
         timeoutMs: 300000
 ```
+
+`sync` fetches and fast-forwards the current branch to its configured upstream. It fails if the branch has no upstream or has diverged, rather than rebasing or creating a merge commit. Neither action pushes to a remote.
 
 `command` is a plain argv — the program first, then its arguments. Nothing is tied to git: the plugin runs the program in the session's directory without a shell, so a pipeline or a shell builtin has to be spelled out, for example `[pwsh, -NoProfile, -Command, "git fetch; git rebase origin/main"]`.
 
@@ -131,8 +122,8 @@ Then restart DeepSeek Harness: a page refresh reloads the browser half but does 
 ## Privacy
 
 - Read-only git for the row: `rev-parse` and `status --porcelain=v2`.
-- The `command` of a button runs only when you click it; there is no built-in command set.
-- Reads the `actions` config from the profile's `cordis.patch.yml`; writes nothing outside the OS temp directory.
+- The `command` of a button runs only when you click it; the default `fetch` button is configured in the bundle and does not run automatically.
+- Reads the effective Loader `actions` config (bundle defaults with profile overrides); the plugin itself writes nothing outside the OS temp directory.
 - Three routes under the harness's normal same-origin authentication: `GET /api/statusline/git?cwd=<absolute path>`, `POST /api/statusline/action`, and `POST /api/statusline/report`.
 - Nothing is written to disk unless `DSH_STATUSLINE_REPORT=1` is set, in which case the self-check log goes to the OS temp directory.
 

@@ -1,0 +1,17 @@
+# Example statusline actions. Copy this entry into your profile's cordis.patch.yml.
+# If a statusline entry already exists, replace its config.actions list instead.
+# This file is shipped with the plugin but is not loaded automatically.
+- id: statusline
+  config:
+    actions:
+      # Single command: refresh remote-tracking branches.
+      - id: fetch
+        label: fetch
+        command: [git, fetch, --prune]
+      # Composite command: fetch, then fast-forward the current branch to its upstream.
+      - id: sync
+        label: sync
+        steps:
+          - [git, fetch, --prune]
+          - [git, merge, --ff-only, "@{upstream}"]
+        timeoutMs: 300000

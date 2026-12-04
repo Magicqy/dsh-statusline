@@ -2,3 +2,8 @@
 - insert:
     - id: statusline
       name: dsh-statusline
+      config:
+        actions:
+          - id: fetch
+            label: fetch
+            command: [git, fetch, --prune]
