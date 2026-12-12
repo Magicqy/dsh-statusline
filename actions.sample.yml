@@ -1,17 +1,36 @@
 # Example statusline actions. Copy this entry into your profile's cordis.patch.yml.
 # If a statusline entry already exists, replace its config.actions list instead.
 # This file is shipped with the plugin but is not loaded automatically.
+# Keep only the buttons you need. Nothing runs until you click a button.
 - id: statusline
   config:
     actions:
-      # Single command: refresh remote-tracking branches.
+      # Refresh remote-tracking branches without changing the working tree.
       - id: fetch
         label: fetch
-        command: [git, fetch, --prune]
-      # Composite command: fetch, then fast-forward the current branch to its upstream.
-      - id: sync
-        label: sync
+        command: ["git", "fetch", "--prune"]
+        timeoutMs: 300000
+      # Rebase onto the current branch's upstream (not necessarily origin/main).
+      - id: pull
+        label: pull
+        command: ["git", "pull", "--rebase"]
+        timeoutMs: 300000
+      # Explicit refspec also works when origin has a restricted fetch refspec.
+      # If fetch fails, rebase does not run. No merge, branch switch or push.
+      - id: rebase-main
+        label: rebase main
         steps:
-          - [git, fetch, --prune]
-          - [git, merge, --ff-only, "@{upstream}"]
+          - ["git", "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"]
+          - ["git", "rebase", "origin/main"]
+        timeoutMs: 300000
+      # Uses Git's configured push destination; does not publish/set upstream.
+      - id: push
+        label: push
+        command: ["git", "push"]
+        timeoutMs: 300000
+      # For your own feature branch after rebasing; never use plain --force.
+      # The lease uses local remote-tracking refs, not a reviewed/pinned commit.
+      - id: push-force
+        label: push force
+        command: ["git", "push", "--force-with-lease"]
         timeoutMs: 300000

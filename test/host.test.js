@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply } from "../index.js";
+import { readSampleActions } from "./sample-actions.js";
 
 function cleanup(root) {
   // Git marks loose objects read-only, which Windows rmSync may not remove.
@@ -34,12 +35,29 @@ function fixture(t) {
     Object.assign(process.env, saved);
   });
   const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const identity = (cwd) => {
+    git(cwd, "config", "user.name", "Test");
+    git(cwd, "config", "user.email", "test@example.invalid");
+    return cwd;
+  };
   const repo = (name) => {
     const cwd = join(root, name);
     mkdirSync(cwd);
     git(cwd, "init", "-q", "-b", "main");
-    git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial");
+    identity(cwd);
+    git(cwd, "commit", "--allow-empty", "-qm", "initial");
     return cwd;
+  };
+  const clone = (name, remote) => {
+    const cwd = join(root, name);
+    git(root, "clone", "--quiet", remote, cwd);
+    return identity(cwd);
+  };
+  const commit = (cwd, name) => {
+    writeFileSync(join(cwd, `${name}.txt`), `${name}\n`);
+    git(cwd, "add", "--", `${name}.txt`);
+    git(cwd, "commit", "-qm", name);
+    return git(cwd, "rev-parse", "HEAD");
   };
   const source = (cwd) => {
     const remote = join(root, "source.git");
@@ -47,7 +65,7 @@ function fixture(t) {
     git(cwd, "remote", "add", "origin", remote);
     return remote;
   };
-  return { root, git, repo, source };
+  return { root, git, repo, source, clone, commit };
 }
 
 const action = (id, command) => ({ id, label: id, command });
@@ -72,6 +90,166 @@ function summaries(state) {
   return Object.fromEntries(state.actions.map(({ id, disabledReason }) => [id, disabledReason]));
 }
 
+test("real sample keeps all five normalized actions and exact safety flags", async (t) => {
+  const expected = [
+    { id: "fetch", label: "fetch", command: ["git", "fetch", "--prune"], timeoutMs: 300000 },
+    { id: "pull", label: "pull", command: ["git", "pull", "--rebase"], timeoutMs: 300000 },
+    { id: "rebase-main", label: "rebase main", steps: [["git", "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"], ["git", "rebase", "origin/main"]], timeoutMs: 300000 },
+    { id: "push", label: "push", command: ["git", "push"], timeoutMs: 300000 },
+    { id: "push-force", label: "push force", command: ["git", "push", "--force-with-lease"], timeoutMs: 300000 },
+  ];
+  const actions = readSampleActions();
+  assert.deepEqual(actions, expected);
+  const { repo } = fixture(t);
+  const state = await routes(actions).get(repo("checkout"));
+  assert.deepEqual(state.actions.map(({ id, label }) => ({ id, label })), expected.map(({ id, label }) => ({ id, label })));
+  const reason = summaries(state);
+  assert.match(reason.pull, /upstream/i);
+  for (const id of ["fetch", "push", "push-force"]) assert.match(reason[id], /remote/i);
+  // Explicit origin/main targets are left to Git, not mistaken for branch upstream.
+  assert.equal(reason["rebase-main"], undefined);
+});
+
+test("sample helper explicitly rejects unsupported YAML, argv and incomplete actions", (t) => {
+  const { root } = fixture(t);
+  const sample = readFileSync(new URL("../actions.sample.yml", import.meta.url), "utf8");
+  const malformed = [
+    sample.replace('["git", "fetch", "--prune"]', "['git', 'fetch', '--prune']"),
+    sample.replace("        label: fetch", "         label: fetch"),
+    sample.replace("        timeoutMs: 300000", "        unknown: 300000"),
+    sample.replace("        timeoutMs: 300000", ""),
+    sample.replace("        command: [\"git\", \"fetch\", \"--prune\"]", "        command: [\"git\", \"fetch\", \"--prune\"]\n        steps:\n          - [\"git\", \"status\"]"),
+    sample.replace("        steps:", "        steps: []"),
+    sample.replace("        label: fetch", "        label: fetch\n        label: duplicate"),
+    sample.replace('command: ["git", "fetch", "--prune"]', 'command: ["git", 3]'),
+    sample.replace("- id: statusline", "- id: another-plugin"),
+  ];
+  for (const [index, text] of malformed.entries()) {
+    const file = join(root, `invalid-${index}.yml`);
+    writeFileSync(file, text);
+    assert.throws(() => readSampleActions(file), /Unsupported sample syntax at line \d+:/, `fixture ${index}`);
+  }
+});
+
+test("sample pull rebases local commits onto its own upstream, not origin/main", async (t) => {
+  const { repo, source, clone, commit, git } = fixture(t);
+  const seed = repo("seed");
+  git(seed, "checkout", "-qb", "topic");
+  commit(seed, "topic-base");
+  git(seed, "checkout", "main");
+  const remote = source(seed);
+  const cwd = clone("checkout", remote);
+  git(cwd, "checkout", "-qb", "feature", "--track", "origin/topic");
+  const before = commit(cwd, "local-change");
+  const peer = clone("peer", remote);
+  git(peer, "checkout", "topic");
+  const upstream = commit(peer, "upstream-change");
+  git(peer, "push", "origin", "topic");
+  commit(seed, "main-only-change");
+  git(seed, "push", "origin", "main");
+  const result = await routes(readSampleActions()).post(cwd, "pull");
+  assert.equal(result.status, 200, result.body.message);
+  assert.equal(result.body.command, "git pull --rebase");
+  assert.equal(git(cwd, "branch", "--show-current"), "feature");
+  assert.equal(git(cwd, "rev-parse", "@{upstream}"), upstream);
+  assert.equal(git(cwd, "rev-parse", "HEAD^"), upstream);
+  assert.notEqual(git(cwd, "rev-parse", "HEAD"), before);
+  assert.equal(git(cwd, "log", "--format=%s", `${upstream}..HEAD`), "local-change");
+  assert.equal(git(cwd, "rev-list", "--count", "--merges", `${upstream}..HEAD`), "0");
+  assert.equal(existsSync(join(cwd, "main-only-change.txt")), false);
+  assert.equal(existsSync(join(cwd, "local-change.txt")), true);
+});
+
+test("sample rebase-main refreshes main despite restricted fetch and stops when fetch fails", async (t) => {
+  const { root, repo, source, clone, commit, git } = fixture(t);
+  const seed = repo("seed");
+  const base = git(seed, "rev-parse", "HEAD");
+  git(seed, "branch", "feature");
+  const remote = source(seed);
+  const cwd = clone("checkout", remote);
+  git(cwd, "checkout", "feature");
+  commit(cwd, "feature-change");
+  const restricted = "+refs/heads/feature:refs/remotes/origin/feature";
+  git(cwd, "config", "remote.origin.fetch", restricted);
+  const latest = commit(seed, "main-update");
+  git(seed, "push", "origin", "main");
+  assert.equal(git(cwd, "rev-parse", "origin/main"), base);
+  const api = routes(readSampleActions());
+  const result = await api.post(cwd, "rebase-main");
+  assert.equal(result.status, 200, result.body.message);
+  assert.equal(result.body.ok, true);
+  assert.match(result.body.message, /\[1\/2\] git fetch origin \+refs\/heads\/main:refs\/remotes\/origin\/main/);
+  assert.match(result.body.message, /\[2\/2\] git rebase origin\/main/);
+  assert.equal(git(cwd, "rev-parse", "origin/main"), latest);
+  assert.equal(git(cwd, "rev-parse", "HEAD^"), latest);
+  assert.equal(git(cwd, "branch", "--show-current"), "feature");
+  assert.equal(git(cwd, "rev-parse", "@{upstream}"), base);
+  assert.equal(git(cwd, "config", "--get-all", "remote.origin.fetch"), restricted);
+  assert.equal(git(cwd, "status", "--porcelain"), "");
+  assert.equal(git(root, "--git-dir", remote, "rev-parse", "refs/heads/feature"), base);
+
+  // Make origin/main a real rebase opportunity, then break only the local URL.
+  const next = commit(seed, "later-main-update");
+  git(seed, "push", "origin", "main");
+  git(cwd, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main");
+  assert.equal(git(cwd, "rev-parse", "origin/main"), next);
+  const before = git(cwd, "rev-parse", "HEAD");
+  git(cwd, "remote", "set-url", "origin", join(root, "missing.git"));
+  const failed = await api.post(cwd, "rebase-main");
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.ok, false);
+  assert.notEqual(failed.body.code, 0);
+  assert.match(failed.body.message, /step 1 failed/i);
+  assert.doesNotMatch(failed.body.message, /\[2\/2\]/);
+  assert.equal(git(cwd, "rev-parse", "HEAD"), before);
+  assert.equal(git(cwd, "status", "--porcelain"), "");
+});
+
+test("sample push and force-with-lease use local bare remote and reject a stale lease", async (t) => {
+  const { root, repo, source, clone, commit, git } = fixture(t);
+  const seed = repo("seed");
+  git(seed, "branch", "feature");
+  const remote = source(seed);
+  const cwd = clone("checkout", remote);
+  git(cwd, "checkout", "feature");
+  const mainBefore = git(root, "--git-dir", remote, "rev-parse", "refs/heads/main");
+  const normal = commit(cwd, "normal-push");
+  const api = routes(readSampleActions());
+  const pushed = await api.post(cwd, "push");
+  assert.equal(pushed.status, 200, pushed.body.message);
+  assert.equal(pushed.body.command, "git push");
+  assert.equal(git(root, "--git-dir", remote, "rev-parse", "refs/heads/feature"), normal);
+
+  git(cwd, "commit", "--amend", "-qm", "rewritten-push");
+  const rewritten = git(cwd, "rev-parse", "HEAD");
+  assert.notEqual(rewritten, normal);
+  const notForced = await api.post(cwd, "push");
+  assert.equal(notForced.status, 502);
+  assert.match(notForced.body.message, /rejected|non-fast-forward/i);
+  assert.equal(git(root, "--git-dir", remote, "rev-parse", "refs/heads/feature"), normal);
+  const forced = await api.post(cwd, "push-force");
+  assert.equal(forced.status, 200, forced.body.message);
+  assert.equal(forced.body.command, "git push --force-with-lease");
+  assert.equal(git(root, "--git-dir", remote, "rev-parse", "refs/heads/feature"), rewritten);
+  assert.equal(git(cwd, "rev-parse", "origin/feature"), rewritten);
+
+  const peer = clone("peer", remote);
+  git(peer, "checkout", "feature");
+  const peerTip = commit(peer, "peer-update");
+  git(peer, "push", "origin", "feature");
+  git(cwd, "commit", "--amend", "-qm", "another-rewrite");
+  const localTip = git(cwd, "rev-parse", "HEAD");
+  assert.equal(git(cwd, "rev-parse", "origin/feature"), rewritten);
+  const stale = await api.post(cwd, "push-force");
+  assert.equal(stale.status, 502);
+  assert.equal(stale.body.ok, false);
+  assert.notEqual(stale.body.code, 0);
+  assert.match(stale.body.message, /stale info/i);
+  assert.equal(git(root, "--git-dir", remote, "rev-parse", "refs/heads/feature"), peerTip);
+  assert.equal(git(cwd, "rev-parse", "HEAD"), localTip);
+  assert.equal(git(root, "--git-dir", remote, "rev-parse", "refs/heads/main"), mainBefore);
+});
+
 test("status distinguishes missing remotes/upstream and preserves arbitrary configured actions", async (t) => {
   const { repo } = fixture(t);
   const cwd = repo("checkout");
@@ -94,7 +272,7 @@ test("status distinguishes missing remotes/upstream and preserves arbitrary conf
   assert.equal(result.body.command, "git pull --ff-only");
 });
 
-test("sample sync preflight prevents even its first fetch; configured remotes do not imply upstream", async (t) => {
+test("custom sync compatibility: preflight prevents even its first fetch; remotes do not imply upstream", async (t) => {
   const { repo, source } = fixture(t);
   const cwd = repo("checkout");
   source(cwd);
