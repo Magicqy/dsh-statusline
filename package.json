@@ -42,7 +42,7 @@
   "license": "MIT",
   "author": "Yong",
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": "^0.3.0-rc.2"
   },
   "dsh": {
     "bundle": {
