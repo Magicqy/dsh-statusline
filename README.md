@@ -139,7 +139,7 @@ Then restart DeepSeek Harness: a page refresh reloads the browser half but does 
 ## Requirements
 
 - `git` on PATH for the row itself. The row runs only read-only commands, with a 5 s timeout; a missing or slow `git` is reported as such instead of being shown as "not a git repository". The action buttons run their configured `command`, which does not have to be git at all.
-- DSH `0.2.2-rc.x`; developed and tested on `0.2.2-rc.5`. The client reads the sessions store shape (`retainedBy`, `projectionsBySession`), so a future release may need an update.
+- DSH `^0.3.0-rc.2` (declared in `engines.dsh`); tested on `0.3.0-rc.2` and `0.3.0-rc.4`. The client reads the sessions store shape (`retainedBy`, `projectionsBySession`), so a future release may need an update.
 
 ## Privacy
 
