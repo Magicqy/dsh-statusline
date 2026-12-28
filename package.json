@@ -1,6 +1,6 @@
 {
   "name": "dsh-statusline",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "A bottom status line for DeepSeek Harness: git branch, worktree, working directory, change counts, ahead/behind, and a user-configured row of arbitrary command buttons.",
   "type": "module",
   "scripts": {
@@ -42,7 +42,7 @@
   "license": "MIT",
   "author": "Yong",
   "engines": {
-    "dsh": "^0.3.0-rc.2"
+    "dsh": "^0.4.0-rc.1"
   },
   "devDependencies": {
     "semver": "^7.8.6"
